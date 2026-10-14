@@ -12,20 +12,31 @@ const SubtitleRenderer = (() => {
 
   const LOG_PREFIX = '[NF雙語字幕-渲染]';
 
+  // 字幕樣式預設值（與 background/service-worker.js 的 DEFAULT_SETTINGS 一致）
+  const DEFAULT_SETTINGS = {
+    fontSize: 38, // px
+    position: 'above', // above | below
+    opacity: 0.9,
+    fontColor: '#ffffff',
+    bgColor: 'rgba(0, 0, 0, 0.75)'
+  };
+
   // ==================== TTML/DFXP 解析器 ====================
+
+  // Netflix TTML 預設 10,000,000 ticks per second；檔案可用 ttp:tickRate 覆寫
+  const DEFAULT_TICK_RATE = 10000000;
 
   /**
    * 解析時間字串為秒數
    * 支援格式: "HH:MM:SS.mmm", "HH:MM:SS:FF", "123.456s", "12345ms", "12345t" (tick)
    */
-  function parseTimeString(timeStr) {
+  function parseTimeString(timeStr, tickRate = DEFAULT_TICK_RATE) {
     if (!timeStr) return 0;
 
     // tick-based format (Netflix 常用)
     const tickMatch = timeStr.match(/^(\d+)t$/);
     if (tickMatch) {
-      // Netflix 使用 10,000,000 ticks per second
-      return parseInt(tickMatch[1]) / 10000000;
+      return parseInt(tickMatch[1]) / tickRate;
     }
 
     // 毫秒格式
@@ -72,23 +83,97 @@ const SubtitleRenderer = (() => {
    * 從 XML 文字節點中提取純文字（保留換行）
    * 注意：只在最外層 trim；遞迴中不可 trim，否則相鄰 span 之間的空格會遺失
    */
-  function extractTextFromNode(node) {
-    return collectNodeText(node).trim();
+  function extractTextFromNode(node, styleRuby) {
+    return collectNodeText(node, styleRuby || {}).trim();
   }
 
-  function collectNodeText(node) {
+  // 振り仮名（ruby）以私用區字元編碼在 cue.text 中：OPEN 基底 SEP 讀音 CLOSE，
+  // 渲染時再轉成 <ruby>/<rt>。這樣 cue.text 仍是單一字串，比對與換行合併都不受影響。
+  const RUBY_OPEN = '\uE000';
+  const RUBY_SEP = '\uE001';
+  const RUBY_CLOSE = '\uE002';
+  const RUBY_PATTERN = /\uE000([^\uE001\uE002]*)\uE001([^\uE002]*)\uE002/g;
+
+  function encodeRuby(base, reading) {
+    if (!reading.trim()) return base;
+    if (!base.trim()) return reading;
+    return RUBY_OPEN + base + RUBY_SEP + reading + RUBY_CLOSE;
+  }
+
+  const TTS_NS = 'http://www.w3.org/ns/ttml#styling';
+
+  /**
+   * 取得 TTML 元素的 tts:ruby 角色（container / base / text / delimiter …），
+   * 可能直接寫在元素上，也可能透過 style 引用（IMSC 1.1 / Netflix 兩種寫法都有）
+   */
+  function getRubyRole(el, styleRuby) {
+    const direct = el.getAttribute('tts:ruby') || el.getAttributeNS(TTS_NS, 'ruby');
+    if (direct) return direct;
+    for (const ref of (el.getAttribute('style') || '').split(/\s+/).filter(Boolean)) {
+      if (styleRuby[ref]) return styleRuby[ref];
+    }
+    return null;
+  }
+
+  function collectNodeText(node, styleRuby) {
     let text = '';
     for (const child of node.childNodes) {
       if (child.nodeType === Node.TEXT_NODE) {
         text += child.textContent;
       } else if (child.nodeName === 'br' || child.localName === 'br') {
         text += '\n';
-      } else {
-        // span 及其他元素一律遞迴取出內部文字
-        text += collectNodeText(child);
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const role = getRubyRole(child, styleRuby);
+        if (role === 'container') {
+          text += collectRubyContainer(child, styleRuby);
+        } else if (role !== 'delimiter') {
+          // span 及其他元素一律遞迴取出內部文字（ruby 括號 delimiter 略過）
+          text += collectNodeText(child, styleRuby);
+        }
       }
     }
     return text;
+  }
+
+  /**
+   * 將 ruby container 拆成基底文字與讀音，避免讀音被直接接在漢字後面
+   */
+  function collectRubyContainer(container, styleRuby) {
+    let base = '';
+    let reading = '';
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        const role = getRubyRole(child, styleRuby);
+        if (role === 'base' || role === 'baseContainer') {
+          base += collectNodeText(child, styleRuby);
+        } else if (role === 'text' || role === 'textContainer') {
+          reading += collectNodeText(child, styleRuby);
+        } else if (role !== 'delimiter') {
+          walk(child);
+        }
+      }
+    };
+    walk(container);
+    return encodeRuby(base, reading);
+  }
+
+  /**
+   * WebVTT：將 <ruby>漢字<rt>かんじ</rt></ruby> 轉為 ruby 編碼（</rt> 可省略）
+   */
+  function convertVTTRuby(text) {
+    const stripTags = (s) => s.replace(/<[^>]+>/g, '');
+    return text.replace(/<ruby\b[^>]*>([\s\S]*?)<\/ruby>/gi, (_, inner) => {
+      const pieces = inner.split(/<rt\b[^>]*>/i);
+      let out = '';
+      let base = pieces[0];
+      for (let i = 1; i < pieces.length; i++) {
+        const [reading, rest = ''] = pieces[i].split(/<\/rt>/i);
+        out += encodeRuby(stripTags(base), stripTags(reading));
+        base = rest;
+      }
+      return out + stripTags(base);
+    });
   }
 
   /**
@@ -119,24 +204,27 @@ const SubtitleRenderer = (() => {
         console.warn(LOG_PREFIX, 'XML 解析警告:', parseError.textContent.substring(0, 100));
       }
 
-      // 取得 tickRate（如果有的話）
       const ttElement = doc.querySelector('tt') || doc.documentElement;
-      const tickRate = ttElement.getAttribute('ttp:tickRate') || 
-                       ttElement.getAttributeNS('http://www.w3.org/ns/ttml#parameter', 'tickRate');
+      const tickRate = parseInt(
+        ttElement.getAttribute('ttp:tickRate') ||
+        ttElement.getAttributeNS('http://www.w3.org/ns/ttml#parameter', 'tickRate')
+      ) || DEFAULT_TICK_RATE;
 
       // ---- 建立垂直位置對照表，用於排序同時出現的多行字幕 ----
-      const TTS_NS = 'http://www.w3.org/ns/ttml#styling';
       const XML_NS = 'http://www.w3.org/XML/1998/namespace';
       const getId = (el) => el.getAttribute('xml:id') || el.getAttributeNS(XML_NS, 'id');
       const getOrigin = (el) => el.getAttribute('tts:origin') || el.getAttributeNS(TTS_NS, 'origin');
 
-      // style id → Y
+      // style id → Y；style id → tts:ruby 角色（日文振り仮名）
       const styleY = {};
+      const styleRuby = {};
       doc.querySelectorAll('style').forEach(s => {
         const id = getId(s);
         if (!id) return;
         const y = parseOriginY(getOrigin(s));
         if (y !== undefined) styleY[id] = y;
+        const ruby = s.getAttribute('tts:ruby') || s.getAttributeNS(TTS_NS, 'ruby');
+        if (ruby) styleRuby[id] = ruby;
       });
 
       // region id → Y（region 自身 origin、其引用的 style，或子 style）
@@ -170,49 +258,25 @@ const SubtitleRenderer = (() => {
         return y;
       };
 
-      // 尋找所有 <p> 元素（字幕段落）
-      const paragraphs = doc.querySelectorAll('p');
-
-      paragraphs.forEach(p => {
+      // 每個 <p> 是一段字幕
+      doc.querySelectorAll('p').forEach(p => {
         const begin = p.getAttribute('begin');
-        const end = p.getAttribute('end') || p.getAttribute('dur');
-        const text = extractTextFromNode(p);
+        const text = extractTextFromNode(p, styleRuby);
+        if (!begin || !text) return;
 
-        if (begin && text) {
-          let startTime = parseTimeString(begin);
-          let endTime;
-
-          if (p.getAttribute('end')) {
-            endTime = parseTimeString(p.getAttribute('end'));
-          } else if (p.getAttribute('dur')) {
-            endTime = startTime + parseTimeString(p.getAttribute('dur'));
-          } else {
-            endTime = startTime + 5; // 預設顯示 5 秒
-          }
-
-          // 如果有自訂 tickRate，調整時間
-          if (tickRate) {
-            const rate = parseInt(tickRate);
-            if (rate && rate !== 10000000) {
-              // 重新計算 tick
-              const beginTick = begin.match(/^(\d+)t$/);
-              if (beginTick) {
-                startTime = parseInt(beginTick[1]) / rate;
-              }
-              const endTick = (p.getAttribute('end') || '').match(/^(\d+)t$/);
-              if (endTick) {
-                endTime = parseInt(endTick[1]) / rate;
-              }
-            }
-          }
-
-          cues.push({
-            startTime: startTime,
-            endTime: endTime,
-            text: text,
-            position: getParagraphPosition(p)
-          });
+        const startTime = parseTimeString(begin, tickRate);
+        const end = p.getAttribute('end');
+        const dur = p.getAttribute('dur');
+        let endTime;
+        if (end) {
+          endTime = parseTimeString(end, tickRate);
+        } else if (dur) {
+          endTime = startTime + parseTimeString(dur, tickRate);
+        } else {
+          endTime = startTime + 5; // 預設顯示 5 秒
         }
+
+        cues.push({ startTime, endTime, text, position: getParagraphPosition(p) });
       });
 
       // 按開始時間排序
@@ -259,8 +323,8 @@ const SubtitleRenderer = (() => {
         }
 
         if (text) {
-          // 移除 HTML 標籤
-          text = text.replace(/<[^>]+>/g, '');
+          // 先保留 <ruby> 振り仮名，再移除其餘標籤並還原 HTML 實體
+          text = decodeVTTEntities(convertVTTRuby(text).replace(/<[^>]+>/g, ''));
           cues.push({ startTime, endTime, text, position });
         }
       } else {
@@ -269,6 +333,17 @@ const SubtitleRenderer = (() => {
     }
 
     return cues;
+  }
+
+  const VTT_ENTITIES = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+    nbsp: String.fromCharCode(0xA0),
+    lrm: String.fromCharCode(0x200E),
+    rlm: String.fromCharCode(0x200F)
+  };
+
+  function decodeVTTEntities(text) {
+    return text.replace(/&(amp|lt|gt|nbsp|lrm|rlm|quot|apos);/g, (_, name) => VTT_ENTITIES[name]);
   }
 
   function parseVTTTime(timeStr) {
@@ -286,28 +361,9 @@ const SubtitleRenderer = (() => {
 
     if (data.charCodeAt(0) === 0xFEFF) data = data.slice(1); // 去除 BOM 再判斷格式
     const trimmed = data.trim();
-    if (trimmed.startsWith('<?xml') || trimmed.startsWith('<tt') || trimmed.startsWith('<tt:tt')) {
-      return parseTTML(trimmed);
-    } else if (trimmed.startsWith('WEBVTT')) {
-      return parseWebVTT(trimmed);
-    } else {
-      // 嘗試 JSON 格式
-      try {
-        const json = JSON.parse(trimmed);
-        if (json && json.cues) {
-          return json.cues.map(c => ({
-            startTime: c.startTime / 1000 || 0,
-            endTime: c.endTime / 1000 || 0,
-            text: c.text || ''
-          }));
-        }
-      } catch (e) {
-        // 不是 JSON，嘗試 TTML
-        if (trimmed.includes('<p ') || trimmed.includes('<p>')) {
-          return parseTTML(`<?xml version="1.0"?><tt>${trimmed}</tt>`);
-        }
-      }
-    }
+    // injected.js 只會轉送 WebVTT 或 TTML（XML）
+    if (trimmed.startsWith('WEBVTT')) return parseWebVTT(trimmed);
+    if (trimmed.startsWith('<')) return parseTTML(trimmed);
 
     console.warn(LOG_PREFIX, '無法識別字幕格式');
     return [];
@@ -373,16 +429,9 @@ const SubtitleRenderer = (() => {
       this.container = null;
       this.textElement = null;
       this.videoElement = null;
-      this.animationFrameId = null;
       this.isActive = false;
       this.lastDisplayedText = '';
-      this.settings = {
-        fontSize: 'medium', // small, medium, large
-        position: 'above',  // above, below
-        opacity: 0.9,
-        fontColor: '#ffffff',
-        bgColor: 'rgba(0, 0, 0, 0.75)'
-      };
+      this.settings = { ...DEFAULT_SETTINGS };
 
       this._onTimeUpdate = this._onTimeUpdate.bind(this);
       this._onFullscreenChange = this._onFullscreenChange.bind(this);
@@ -500,27 +549,25 @@ const SubtitleRenderer = (() => {
         padding: '4px 12px',
         borderRadius: '4px',
         fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-        fontSize: '2.4em',
         fontWeight: '500',
         lineHeight: '1.4',
         textAlign: 'center',
-        color: '#ffffff',
-        backgroundColor: 'rgba(0, 0, 0, 0.75)',
         textShadow: '1px 1px 2px rgba(0, 0, 0, 0.8)',
         whiteSpace: 'pre-wrap',
         wordWrap: 'break-word',
         maxWidth: '80%',
-        opacity: '1',
+        opacity: '0', // 有字幕時才由 _onTimeUpdate 顯示，避免出現空白底框
         transition: 'opacity 0.15s ease-in-out'
       });
 
       this.container.appendChild(this.textElement);
-      
+
       const targetParent = document.fullscreenElement || document.body;
       targetParent.appendChild(this.container);
 
-      this._applyStyles();
-      this._repositionContainer();
+      // 新容器是空的：清掉上次顯示的文字，讓下一次 timeupdate 立即重繪目前字幕
+      this.lastDisplayedText = '';
+      this._applyStyles(); // 內含 _repositionContainer()
     }
 
     /**
@@ -569,16 +616,13 @@ const SubtitleRenderer = (() => {
     _applyStyles() {
       if (!this.container || !this.textElement) return;
 
-      const fontSizes = {
-        small: '1.8em',
-        medium: '2.4em',
-        large: '3.0em'
-      };
-
-      this.textElement.style.fontSize = fontSizes[this.settings.fontSize] || '2.4em';
-      this.textElement.style.color = this.settings.fontColor || '#ffffff';
-      this.textElement.style.backgroundColor = this.settings.bgColor || 'rgba(0, 0, 0, 0.75)';
-      this.container.style.opacity = String(this.settings.opacity !== undefined ? this.settings.opacity : 0.9);
+      const fontSize = Number(this.settings.fontSize);
+      this.textElement.style.fontSize = Number.isFinite(fontSize)
+        ? `${Math.min(96, Math.max(12, fontSize))}px`
+        : `${DEFAULT_SETTINGS.fontSize}px`;
+      this.textElement.style.color = this.settings.fontColor || DEFAULT_SETTINGS.fontColor;
+      this.textElement.style.backgroundColor = this.settings.bgColor || DEFAULT_SETTINGS.bgColor;
+      this.container.style.opacity = String(this.settings.opacity ?? DEFAULT_SETTINGS.opacity);
 
       this._repositionContainer();
     }
@@ -629,11 +673,6 @@ const SubtitleRenderer = (() => {
         clearTimeout(this._observerTimer);
         this._observerTimer = null;
       }
-
-      if (this.animationFrameId) {
-        cancelAnimationFrame(this.animationFrameId);
-        this.animationFrameId = null;
-      }
     }
 
     /**
@@ -655,16 +694,54 @@ const SubtitleRenderer = (() => {
       if (newText !== this.lastDisplayedText) {
         this.lastDisplayedText = newText;
 
-        // 使用 textContent 避免字幕內容被當成 HTML 執行；
+        // 只用 textContent / createElement，避免字幕內容被當成 HTML 執行；
         // white-space: pre-wrap 已能正確呈現 \n 換行
         if (newText) {
-          this.textElement.textContent = newText;
+          this._renderText(newText);
           this.textElement.style.opacity = '1';
         } else {
           this.textElement.textContent = '';
           this.textElement.style.opacity = '0';
         }
       }
+    }
+
+    /**
+     * 輸出字幕文字；ruby 編碼段落轉為 <ruby>基底<rt>讀音</rt></ruby>，讀音顯示在漢字上方
+     */
+    _renderText(text) {
+      const el = this.textElement;
+      if (text.indexOf(RUBY_OPEN) === -1) {
+        el.textContent = text;
+        return;
+      }
+
+      el.textContent = '';
+      let last = 0;
+      RUBY_PATTERN.lastIndex = 0;
+      let m;
+      while ((m = RUBY_PATTERN.exec(text)) !== null) {
+        if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+
+        const ruby = document.createElement('ruby');
+        ruby.style.rubyPosition = 'over';
+        ruby.appendChild(document.createTextNode(m[1]));
+        const rt = document.createElement('rt');
+        // inline style 防止 Netflix 頁面 CSS 影響讀音的顯示
+        Object.assign(rt.style, {
+          display: 'ruby-text',
+          fontSize: '0.5em',
+          lineHeight: '1',
+          fontWeight: 'inherit',
+          color: 'inherit'
+        });
+        rt.textContent = m[2];
+        ruby.appendChild(rt);
+        el.appendChild(ruby);
+
+        last = RUBY_PATTERN.lastIndex;
+      }
+      if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
     }
 
     /**
@@ -726,13 +803,5 @@ const SubtitleRenderer = (() => {
     }
   }
 
-  // 公開 API
-  return {
-    Renderer,
-    parseSubtitle,
-    parseTTML,
-    parseWebVTT,
-    findCurrentCues,
-    parseTimeString
-  };
+  return { Renderer, parseSubtitle };
 })();

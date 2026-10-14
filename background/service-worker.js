@@ -1,37 +1,37 @@
 /**
  * service-worker.js - Background Service Worker
  *
- * 功能：
- * 1. 處理安裝事件並寫入預設設定
- * 2. 更新時補齊新增的設定鍵（保留使用者既有設定）
- *
- * 註：Popup 直接向 Content Script 查詢狀態（GET_STATE），
- *     因此這裡不再需要快取字幕軌道或轉發訊息。
+ * 只負責安裝/更新時的設定初始化；執行期間 Popup 與 Content Script 直接溝通，
+ * 不經過這裡。
  */
 
+// 與 content/subtitle-renderer.js 的 DEFAULT_SETTINGS 一致
 const DEFAULT_SETTINGS = {
-  fontSize: 'medium',
+  fontSize: 38,
   position: 'above',
   opacity: 0.9,
   fontColor: '#ffffff',
   bgColor: 'rgba(0, 0, 0, 0.75)'
 };
 
+// 1.3.0 以前字體大小存成 small / medium / large，改為像素值
+const LEGACY_FONT_SIZES = { small: 29, medium: 38, large: 48 };
+
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') {
-    console.log('[NF雙語字幕] 擴充功能已安裝');
     chrome.storage.local.set({
       isEnabled: true,
       secondLanguage: null,
       settings: DEFAULT_SETTINGS
     });
   } else if (details.reason === 'update') {
-    console.log('[NF雙語字幕] 擴充功能已更新至', chrome.runtime.getManifest().version);
-    // 新版本若新增設定鍵，以預設值補齊；使用者已設定的值不受影響
+    // 以預設值補齊新增的設定鍵；使用者已設定的值不受影響
     chrome.storage.local.get(['settings'], (result) => {
-      chrome.storage.local.set({
-        settings: { ...DEFAULT_SETTINGS, ...(result.settings || {}) }
-      });
+      const settings = { ...DEFAULT_SETTINGS, ...(result.settings || {}) };
+      if (typeof settings.fontSize === 'string') {
+        settings.fontSize = LEGACY_FONT_SIZES[settings.fontSize] || DEFAULT_SETTINGS.fontSize;
+      }
+      chrome.storage.local.set({ settings });
     });
   }
 });

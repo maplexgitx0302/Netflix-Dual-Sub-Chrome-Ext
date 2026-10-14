@@ -16,6 +16,8 @@
   const statusText = document.getElementById('status-text');
   const languageSelect = document.getElementById('language-select');
   const fontSizeGroup = document.getElementById('font-size-group');
+  const fontSizeSlider = document.getElementById('font-size-slider');
+  const fontSizeValue = document.getElementById('font-size-value');
   const positionGroup = document.getElementById('position-group');
   const opacitySlider = document.getElementById('opacity-slider');
   const opacityValue = document.getElementById('opacity-value');
@@ -25,6 +27,12 @@
 
   let currentTabId = null;
   let isNetflixTab = false;
+
+  const FONT_SIZE_PRESETS = {
+    small: 29,
+    medium: 38,
+    large: 48
+  };
 
   // ==================== 初始化 ====================
 
@@ -188,7 +196,7 @@
 
   function applyStoredSettings(settings) {
     if (settings.fontSize) {
-      setActiveButton(fontSizeGroup, settings.fontSize);
+      updateFontSizeControl(settings.fontSize);
     }
     if (settings.position) {
       setActiveButton(positionGroup, settings.position);
@@ -204,6 +212,25 @@
     group.querySelectorAll('.btn-option').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.value === value);
     });
+  }
+
+  function normalizeFontSize(value) {
+    const numericValue = Number(value);
+    const min = Number(fontSizeSlider.min);
+    const max = Number(fontSizeSlider.max);
+
+    if (!Number.isFinite(numericValue)) return FONT_SIZE_PRESETS.medium;
+    return Math.round(Math.min(max, Math.max(min, numericValue)));
+  }
+
+  function updateFontSizeControl(value) {
+    const fontSize = normalizeFontSize(value);
+    fontSizeSlider.value = String(fontSize);
+    fontSizeValue.textContent = `${fontSize} px`;
+
+    const activePreset = Object.keys(FONT_SIZE_PRESETS)
+      .find(key => FONT_SIZE_PRESETS[key] === fontSize);
+    setActiveButton(fontSizeGroup, activePreset || '');
   }
 
   function updateDisabledState() {
@@ -259,8 +286,15 @@
     const btn = e.target.closest('.btn-option');
     if (!btn) return;
 
-    setActiveButton(fontSizeGroup, btn.dataset.value);
-    sendSettingsUpdate({ fontSize: btn.dataset.value });
+    const fontSize = FONT_SIZE_PRESETS[btn.dataset.value];
+    updateFontSizeControl(fontSize);
+    sendSettingsUpdate({ fontSize });
+  });
+
+  fontSizeSlider.addEventListener('input', () => {
+    const fontSize = normalizeFontSize(fontSizeSlider.value);
+    updateFontSizeControl(fontSize);
+    sendSettingsUpdate({ fontSize });
   });
 
   // 字幕位置

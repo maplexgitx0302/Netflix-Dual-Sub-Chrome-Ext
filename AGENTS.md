@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for coding agents (and humans) working in this repository.
 
 ## Project Overview
 
@@ -29,6 +29,19 @@ Quick syntax validation (no test suite exists):
 node --check content/content.js content/injected.js content/subtitle-renderer.js popup/popup.js background/service-worker.js
 ```
 
+## Repository layout
+
+```
+manifest.json            MV3 manifest
+background/              service worker (install/update settings only)
+content/                 content scripts + MAIN-world injected script
+popup/                   toolbar popup UI
+icons/                   extension icons (shipped)
+store-assets/            Chrome Web Store listing screenshots (not shipped)
+package.ps1              builds the store upload ZIP
+PRIVACY.md               privacy policy linked from the store listing
+```
+
 ## Architecture
 
 The extension spans four isolated JavaScript contexts that communicate via message passing:
@@ -55,20 +68,35 @@ Chrome content scripts run in an isolated JavaScript world and cannot access `wi
 | File | Context | Role |
 |------|---------|------|
 | `background/service-worker.js` | Background | Seeds default settings on install (`chrome.runtime.onInstalled`) |
-| `content/content.js` | Content Script | Orchestrator — injects `injected.js`, bridges messages, owns renderer lifecycle, manages `subtitleContentCache` |
-| `content/subtitle-renderer.js` | Content Script | Parses TTML/WebVTT/JSON, renders overlay div, drives timing via `timeupdate` |
-| `content/injected.js` | MAIN World | Intercepts XHR/Fetch, accesses Netflix Player API to discover subtitle tracks and trigger downloads |
+| `content/content.js` | Content Script | Orchestrator — injects `injected.js`, bridges messages, owns renderer lifecycle, manages `subtitleContentCache`, detects SPA navigation |
+| `content/subtitle-renderer.js` | Content Script | Parses TTML/WebVTT, renders overlay div, drives timing via `timeupdate`. Exposes `SubtitleRenderer.{Renderer, parseSubtitle}` |
+| `content/injected.js` | MAIN World | Intercepts XHR/Fetch subtitle downloads, lists tracks via the Netflix Player API, performs the active track switch |
 | `popup/popup.js` | Popup | UI controls, settings read/write via `chrome.storage.local` |
+
+### Messages
+
+| Direction | Type | Purpose |
+|-----------|------|---------|
+| injected → content | `SUBTITLE_TRACKS_FOUND` | Selectable tracks (`{language, bcp47, displayName}`) from `getTimedTextTrackList()` |
+| injected → content | `SUBTITLE_FILE_INTERCEPTED` | A subtitle file Netflix downloaded (`{language, content}`) |
+| injected → content | `SUBTITLE_SWITCH_DONE` | Active switch finished and the original track was restored |
+| content → injected | `DETECT_TRACKS` | Start a fresh track-detection round |
+| content → injected | `SWITCH_SUBTITLE_TRACK` | Temporarily switch the player to `{language}` to trigger its download |
+| popup → content | `GET_STATE`, `SET_ENABLED`, `SET_SECOND_LANGUAGE`, `UPDATE_SETTINGS`, `RETRY_DETECT` | Popup controls |
+
+`window.postMessage` traffic is tagged with `source: 'nf-dual-sub-injected'` / `'nf-dual-sub-content'`.
 
 ### Subtitle delivery flow
 
-Netflix no longer returns download URLs from `getTimedTextTrackList()`. The actual subtitle content reaches the extension through **XHR/Fetch interception only**:
+Netflix no longer exposes subtitle download URLs (neither in `getTimedTextTrackList()` nor
+in a readable manifest), so the extension never fetches subtitles itself. The content reaches
+the extension through **XHR/Fetch interception only**; tracks come only from the Player API.
 
 1. **Passive interception** — `injected.js` monkey-patches `XMLHttpRequest` and `window.fetch`. When Netflix downloads any subtitle file (WebVTT or TTML), `looksLikeSubtitleContent()` detects it and `SUBTITLE_FILE_INTERCEPTED` is posted to `content.js`, which caches it in `subtitleContentCache` keyed by language code.
 
-2. **Language selection** — when the user picks a language in the popup, `selectSecondLanguage()` in `content.js` checks `subtitleContentCache` first (before even looking up the track). If found, it loads immediately. If the track has no `downloadUrls` (the normal case today), it posts `FETCH_SUBTITLE_VIA_PLAYER` to `injected.js`.
+2. **Language selection** — when the user picks a language in the popup, `selectSecondLanguage()` in `content.js` checks `subtitleContentCache` first. If found, it loads immediately; otherwise it posts `SWITCH_SUBTITLE_TRACK` to `injected.js`.
 
-3. **Active switch fallback** — `injected.js` handles `FETCH_SUBTITLE_VIA_PLAYER` by trying ~10 possible Player API setter method names (e.g. `setTimedTextTrack`, `selectTimedTextTrack`, …) to switch Netflix's player to that language, which triggers a subtitle download that the XHR interceptor catches. It restores the original track as soon as the interceptor catches a subtitle **whose language matches the switch target** (`pendingSwitchRestore` + `pendingSwitchLanguage`), with a 2-second timeout as a fallback, then posts `SUBTITLE_SWITCH_DONE`. The language match matters: during episode transitions Netflix concurrently downloads the *native* track, and restoring on that would abort the switch before the target language ever downloads. An intercepted subtitle with no detectable language during a pending switch is assumed to be the switch target.
+3. **Active switch** — `switchToLanguage()` in `injected.js` tries ~10 possible Player API setter method names (e.g. `setTimedTextTrack`, `selectTimedTextTrack`, …) to switch Netflix's player to that language, which triggers a subtitle download that the XHR interceptor catches. It restores the original track as soon as the interceptor catches a subtitle **whose language matches the switch target** (`pendingSwitchRestore` + `pendingSwitchLanguage`), with a 2-second timeout as a fallback, then posts `SUBTITLE_SWITCH_DONE`. The language match matters: during episode transitions Netflix concurrently downloads the *native* track, and restoring on that would abort the switch before the target language ever downloads. An intercepted subtitle with no detectable language during a pending switch is assumed to be the switch target.
 
 4. **Cache hit after switch** — the `SUBTITLE_SWITCH_DONE` handler in `content.js` checks the cache and loads the subtitle if present.
 
@@ -86,12 +114,19 @@ mislabeled with its bcp47.
 
 ### Subtitle format support (subtitle-renderer.js)
 
-Handles three formats, auto-detected:
-- **TTML/DFXP** — XML `<p>` elements; supports Netflix tick-based timing (`Nt` = N/10,000,000 sec)
-- **WebVTT** — standard VTT cue parsing
-- **JSON** — Netflix-specific JSON envelope
+Handles the two formats `injected.js` forwards, auto-detected by `parseSubtitle()`:
+- **TTML/DFXP** — XML `<p>` elements; supports tick-based timing (`Nt` = N / `ttp:tickRate`, default 10,000,000)
+- **WebVTT** — standard VTT cue parsing; tags are stripped and HTML entities (`&amp;`, `&lrm;`, …) decoded
 
 Cue lookup at playback time uses binary search for performance.
+
+**Japanese ruby (furigana)** — Netflix's Japanese TTML marks readings with `tts:ruby`
+(`container` / `base` / `text` / `delimiter`), either directly on spans or via referenced
+`<style>` elements; WebVTT uses `<ruby>…<rt>…</rt></ruby>`. Flattening these to plain
+text puts the reading right after the kanji (「漢字かんじ」). The parser instead encodes each
+ruby as `U+E000 base U+E001 reading U+E002` inside `cue.text`, and `_renderText()` rebuilds it
+as `<ruby>`/`<rt>` via `createElement` (never `innerHTML`). Delimiter spans (fallback
+parentheses) are dropped.
 
 **Vertical ordering of stacked lines** — Netflix often emits a multi-line subtitle as
 several positioned cues whose document order does *not* match their on-screen order. Each
@@ -111,7 +146,7 @@ The overlay `div` is appended to `document.body` with `position: fixed` set via 
   isEnabled: boolean,
   secondLanguage: "language-code",   // BCP-47 tag, e.g. "en", "zh-Hant"
   settings: {
-    fontSize: "small" | "medium" | "large",  // 1.8 / 2.4 / 3.0 em
+    fontSize: 38,                    // px (slider 18–72); popup presets 小/中/大 = 29/38/48
     position: "above" | "below",     // relative to native Netflix subtitles
     opacity: 0–1,
     fontColor: "#ffffff",
@@ -120,12 +155,16 @@ The overlay `div` is appended to `document.body` with `position: fixed` set via 
 }
 ```
 
+Defaults live in `DEFAULT_SETTINGS` in both `background/service-worker.js` and
+`content/subtitle-renderer.js` — keep them in sync. Before 1.3.0 `fontSize` was stored as
+`"small" | "medium" | "large"`; the service worker migrates that to px on update.
+
 ### Netflix SPA considerations
 
 - URL changes are detected in `content.js` by polling `location.href` every 1 s plus a `popstate` listener. Patching `history.pushState` in the content script does **not** work — the content script's isolated-world `history` binding never sees Netflix's own MAIN-world `pushState` calls.
-- **Episode changes** (watch→watch navigation, e.g. auto-play next episode) are detected by comparing the `/watch/<id>` video ID in `checkUrlChange()`. On a change, `resetForNewEpisode()` clears `subtitleContentCache`, drops `availableTracks`, destroys the renderer, and re-posts `RETRY_PLAYER_API` **after a 1.5 s delay** — firing immediately tends to reach the previous episode's still-live player session and report stale tracks, which stops the retry chain prematurely. `getActivePlayer()` in `injected.js` also prefers session IDs starting with `watch` over trailer/billboard sessions.
-- **Episode-change watchdog** — the subtitle reload chain (detect tracks → select language → active switch → intercept) can fail silently at several points during a transition. `startEpisodeRetry()` in `content.js` re-posts `RETRY_PLAYER_API` every 4 s (max 6 tries) until `handleSecondSubtitleLoaded` succeeds (`secondSubtitleLoaded` flag); each round re-enters the full chain via `handleTracksFound` → `selectSecondLanguage`. The previously selected language is preserved across episodes.
+- **Episode changes** (watch→watch navigation, e.g. auto-play next episode) are detected by comparing the `/watch/<id>` video ID in `checkUrlChange()`. On a change, `resetForNewEpisode()` clears `subtitleContentCache`, drops `availableTracks`, destroys the renderer, and re-posts `DETECT_TRACKS` **after a 1.5 s delay** — firing immediately tends to reach the previous episode's still-live player session and report stale tracks, which stops the retry chain prematurely. `getActivePlayer()` in `injected.js` also prefers session IDs starting with `watch` over trailer/billboard sessions.
+- **Episode-change watchdog** — the subtitle reload chain (detect tracks → select language → active switch → intercept) can fail silently at several points during a transition. `startEpisodeRetry()` in `content.js` re-posts `DETECT_TRACKS` every 4 s (max 6 tries) until `showSecondSubtitle()` succeeds (`secondSubtitleLoaded` flag); each round re-enters the full chain via `handleTracksFound` → `selectSecondLanguage`. The previously selected language is preserved across episodes.
 - The video element can be replaced; a `MutationObserver` in `subtitle-renderer.js` re-attaches the `timeupdate` listener. The observer callback is throttled (~250 ms) since Netflix mutates the DOM constantly.
 - Fullscreen restructures the DOM; the renderer re-attaches after a 500 ms delay.
-- Subtitle track metadata arrives asynchronously; `popup.js` retries detection up to 10 times at 2-second intervals. In `injected.js`, the Player-API detection loop funnels all retries through a single timer (`playerApiTimer`) so repeated entry points don't stack parallel retry chains.
+- Subtitle track metadata arrives asynchronously; `popup.js` retries detection up to 10 times at 2-second intervals. In `injected.js`, every detection entry point (startup, video-element observer, `DETECT_TRACKS`) goes through `scheduleDetect()`, which uses a single timer (`detectTimer`) so repeated entry points don't stack parallel retry chains.
 - `subtitleContentCache` in `content.js` persists subtitle content across language switches within the same episode; it is cleared on episode change and when leaving the watch page.

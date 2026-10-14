@@ -6,23 +6,9 @@ Desktop.ini
 # Editors
 .vscode/
 .idea/
-*.swp
-*.swo
 
 # Claude Code (personal settings only; .claude/settings.json is shared)
 .claude/settings.local.json
 
-# Node / Dependencies 
-# (Included for future-proofing in case you add build tools)
-node_modules/
-npm-debug.log
-yarn-error.log
-
-# Environment files
-.env
-.env.*
-!.env.example
-
-# Extension built files (optional if you pack it to .zip)
+# Store upload ZIP built by package.ps1
 *.zip
-*.crx
