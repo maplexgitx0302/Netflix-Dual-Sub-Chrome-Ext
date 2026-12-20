@@ -1,6 +1,6 @@
 # 雙語字幕 for Netflix（Chrome 擴充功能）
 
-**版本**：1.3.1｜**最後更新**：2026-12-20
+**版本**：1.3.2｜**最後更新**：2026-12-20
 
 在 Netflix 播放頁面上同時顯示兩種語言的字幕，適合語言學習與多語需求。
 
@@ -17,21 +17,24 @@
 
 ## 安裝
 
-此擴充功能尚未上架 Chrome 線上應用程式商店，需手動載入：
+前往 Chrome 線上應用程式商店安裝：
+
+**[👉 雙語字幕 for Netflix — Chrome 線上應用程式商店](https://chromewebstore.google.com/detail/%E9%9B%99%E8%AA%9E%E5%AD%97%E5%B9%95-for-netflix/knifjclinpiepgonjffnoephmnijdpof)**
+
+點擊「加到 Chrome」即可。從商店安裝的版本會由 Chrome 自動更新，無須手動操作。
+
+### 從原始碼安裝（開發者）
+
+想試用尚未發布的修改，或參與開發時，可以手動載入：
 
 1. 下載或 clone 此 repository
 2. 開啟 Chrome，前往 `chrome://extensions/`
 3. 右上角啟用「開發人員模式」
 4. 點擊「載入未封裝項目」，選擇此資料夾
 
-## 更新
+更新時先 `git pull`（或重新下載並覆蓋資料夾），再到 `chrome://extensions/` 點擊本擴充功能卡片上的重新整理圖示 🔄，最後重新整理 Netflix 播放畫面。
 
-當此專案有新功能或修復發布時，請依照以下步驟更新：
-
-1. 透過 `git pull` 拉取最新的程式碼，或是重新下載最新的 ZIP 檔案並解壓縮覆蓋原來的資料夾。
-2. 開啟 Chrome，前往 `chrome://extensions/`
-3. 找到本擴充功能卡片，點擊右下角的「重新整理 (Refresh)」圖示 🔄。
-4. 重新整理 Netflix 播放畫面即可套用最新版本。
+> 請勿同時安裝商店版與原始碼版，兩者會同時疊加字幕。
 
 ## 使用方式
 

@@ -99,7 +99,7 @@ Chrome content scripts run in an isolated JavaScript world and cannot access `wi
 | injected → content | `SUBTITLE_SWITCH_DONE` | Active switch finished and the original track was restored |
 | content → injected | `DETECT_TRACKS` | Start a fresh track-detection round |
 | content → injected | `SWITCH_SUBTITLE_TRACK` | Temporarily switch the player to `{language}` to trigger its download |
-| content → content | `CONTENT_INSTANCE_STARTED` | A new content-script instance announces `{id}`; any older instance shuts itself down (see "Orphaned content scripts") |
+| content → content | `CONTENT_INSTANCE_STARTED` | A new content-script instance announces `{id, extensionId}`; any older instance shuts itself down (see "Orphaned content scripts") |
 | popup → content | `GET_STATE`, `SET_SECOND_LANGUAGE`, `RETRY_DETECT` | Popup controls (toggle and style settings go through `chrome.storage.onChanged` instead) |
 
 `window.postMessage` traffic is tagged with `source: 'nf-dual-sub-injected'` / `'nf-dual-sub-content'`.
@@ -111,8 +111,12 @@ Netflix tab: it keeps running with a dead `chrome.runtime` and can no longer rec
 messages. Before 1.3.1 its renderer and the new one also deleted each other's container
 (both looked it up by the shared ID) and recreated it every ~250 ms, so the subtitle
 flashed and the toggle could not hide it. Now:
-- each `content.js` instance posts `CONTENT_INSTANCE_STARTED` with a random ID at startup;
-  an instance that sees a different ID calls `shutdown()` (stops timers, destroys its renderer);
+- each `content.js` instance posts `CONTENT_INSTANCE_STARTED` with a random ID and its
+  extension ID (captured at startup, since an orphan's `chrome.runtime.id` is gone);
+  an instance that sees a different instance ID **from the same extension ID** calls
+  `shutdown()` (stops timers, destroys its renderer). The extension-ID check matters: the
+  store build and an unpacked dev build share the page's `window`, and in 1.3.1 (without it)
+  each shut the other down, so no second subtitle showed at all;
 - `checkUrlChange()` and the injected-message handler also call `shutdown()` once
   `chrome.runtime.id` is gone;
 - the renderer only ever removes **its own** container (`this.container`), never by ID.

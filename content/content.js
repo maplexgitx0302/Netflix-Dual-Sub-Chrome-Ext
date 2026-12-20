@@ -43,6 +43,10 @@
   // 再各自重建（不停閃爍）。新實例啟動時廣播自己的 ID，舊實例收到後自行關閉。
 
   const INSTANCE_ID = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  // 啟動時記下擴充功能 ID（成為孤兒後 chrome.runtime.id 會消失）。
+  // 同時安裝商店版與開發版時，兩者的 content script 共用同一個 window，
+  // 只能讓「同一個擴充功能」的新實例取代舊實例，否則兩邊會互相關掉。
+  const EXTENSION_ID = chrome.runtime.id;
   let isAlive = true;
 
   function isExtensionContextValid() {
@@ -87,7 +91,8 @@
 
     // 較新的 content script 實例已啟動 → 本實例是擴充功能重新載入前留下的，自行關閉
     if (event.data.source === SOURCE_CONTENT) {
-      if (event.data.type === 'CONTENT_INSTANCE_STARTED' && event.data.data?.id !== INSTANCE_ID) {
+      const started = event.data.type === 'CONTENT_INSTANCE_STARTED' && event.data.data;
+      if (started && started.extensionId === EXTENSION_ID && started.id !== INSTANCE_ID) {
         shutdown('已有較新的實例接手');
       }
       return;
@@ -331,9 +336,11 @@
   // ==================== 初始化 ====================
 
   // 通知先前留下的舊實例（擴充功能重新載入前的 content script）停止運作
-  window.postMessage({ source: SOURCE_CONTENT, type: 'CONTENT_INSTANCE_STARTED', data: { id: INSTANCE_ID } }, '*');
-  // 移除舊實例可能殘留的字幕容器
-  document.querySelectorAll('#nf-dual-sub-container').forEach(el => el.remove());
+  window.postMessage({
+    source: SOURCE_CONTENT,
+    type: 'CONTENT_INSTANCE_STARTED',
+    data: { id: INSTANCE_ID, extensionId: EXTENSION_ID }
+  }, '*');
 
   injectScript(); // document_start 時立即注入，才能在 Netflix 發出請求前完成攔截
 
