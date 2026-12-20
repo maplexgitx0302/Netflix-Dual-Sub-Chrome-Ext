@@ -1,0 +1,26 @@
+Dual Subtitles for Netflix shows two subtitle languages at once: Netflix's own subtitles stay as they are, and a second language of your choice appears above them (or at the bottom of the screen).
+
+Who is it for?
+• Language learners: watch in your native language and the one you're learning, and see the meaning of every line as you hear it
+• Multilingual households: watch together while everyone reads the language they're most comfortable with
+• Translation practice: compare the original with the translation and see how professional subtitlers handle wording and tone
+
+Features
+• Works with every subtitle language Netflix offers for the title
+• The second subtitle appears and disappears in sync with the video
+• Japanese furigana (readings) are shown above the kanji
+• Adjustable font size (18–72 px), position, and opacity
+• Subtitles load automatically when the next episode starts, with no page refresh
+• Your settings are saved and applied next time
+
+How to use
+1. Play any Netflix title and turn on subtitles in the player (any language)
+2. Click the extension icon in the toolbar
+3. Choose your second subtitle language; it appears on screen within a few seconds
+
+Tip: when you choose a language, Netflix's subtitles may briefly switch to it while the second subtitle file loads. They switch back on their own a moment later.
+
+Privacy & how it works
+The extension only reads the subtitle files the Netflix player itself downloads and displays them with custom styling. Everything happens locally in your browser: no personal data is collected, stored, or transmitted, and there is no tracking or advertising code. The full source code is available on GitHub.
+
+This is an independent, open-source third-party tool. It is not affiliated with, sponsored, or endorsed by Netflix, Inc. Netflix is a trademark of Netflix, Inc.

@@ -24,6 +24,10 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 
 The extension name is intentionally `雙語字幕 for Netflix` (nominative "for X" form) — do not lead with "Netflix" in the manifest name, popup title, or store listing; leading with the trademark risks Chrome Web Store rejection/takedown. `PRIVACY.md` is the privacy policy linked from the store listing and includes the non-affiliation disclaimer.
 
+The store description text lives in `store-assets/description.zh-TW.txt` and `description.en.txt`
+(plain text, pasted into the dashboard as-is). Keep them in sync with user-visible feature
+changes, and keep the non-affiliation/trademark paragraph at the end.
+
 Quick syntax validation:
 ```
 node --check shared/defaults.js content/content.js content/injected.js content/subtitle-renderer.js popup/popup.js background/service-worker.js
@@ -50,7 +54,7 @@ content/                 content scripts + MAIN-world injected script
 shared/defaults.js       default settings + font-size presets (single source for all contexts)
 popup/                   toolbar popup UI
 icons/                   extension icons (shipped)
-store-assets/            Chrome Web Store listing screenshots (not shipped)
+store-assets/            Chrome Web Store listing: screenshots + description.zh-TW.txt / description.en.txt (not shipped)
 tests/                   browser test page for parsers and renderer (not shipped)
 package.ps1              builds the store upload ZIP
 PRIVACY.md               privacy policy linked from the store listing
