@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<!--
+  字幕解析器與渲染器測試（不隨擴充功能打包）。
+  執行：在專案根目錄啟動靜態伺服器，用 Chrome 開啟 /tests/
+    python -m http.server 8000 --bind 127.0.0.1
+    http://127.0.0.1:8000/tests/
+  結果顯示在頁面上，也可由 window.testResults 讀取（{ passed, failed, failures }）。
+-->
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <title>雙語字幕 測試</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; }
+    .pass { color: #137333; }
+    .fail { color: #c5221f; font-weight: 600; }
+    pre { margin: 0 0 0 1.5em; color: #555; white-space: pre-wrap; }
+    #summary { font-size: 18px; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div id="summary">執行中…</div>
+  <div id="log"></div>
+  <video id="test-video" muted></video>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="../content/subtitle-renderer.js"></script>
+  <script src="tests.js"></script>
+</body>
+</html>

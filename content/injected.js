@@ -114,13 +114,38 @@
     return url.includes('/range/') || url.includes('/audio/') || url.includes('/video/');
   }
 
+  // 字幕檔最大約數 MB（含振り仮名的 TTML 也遠小於此）；超過就不讀內容
+  const MAX_SUBTITLE_BYTES = 10 * 1024 * 1024;
+
+  // 明顯不是字幕的 Content-Type：不讀取內容。
+  // 採排除清單而非允許清單，因為字幕 CDN 的 Content-Type 並不固定（text/xml、text/vtt、octet-stream…）
+  const NON_SUBTITLE_TYPE = /json|javascript|ecmascript|html|css|image\/|video\/|audio\/|font\/|protobuf|grpc|mpegurl|dash\+xml|event-stream/i;
+
+  /**
+   * 依回應標頭判斷是否值得讀內容（避免把 Netflix 每個 API 回應都複製、讀進記憶體再掃描）
+   */
+  function mayBeSubtitleResponse(contentType, contentLength) {
+    if (contentType && NON_SUBTITLE_TYPE.test(contentType)) return false;
+    const length = parseInt(contentLength, 10);
+    if (length > MAX_SUBTITLE_BYTES) return false;
+    return true;
+  }
+
   /**
    * 判斷回應內容是否為字幕檔案（WebVTT 或 TTML/XML）
+   * 只檢查開頭：字幕格式的特徵都在檔案前段，不需掃描整份內容
    */
   function looksLikeSubtitleContent(text) {
     if (!text || text.length < 20) return false;
-    return text.startsWith('WEBVTT') ||
-      (text.includes('<?xml') && (text.includes('timedtext') || text.includes('<tt ') || text.includes('<TT ')));
+    let head = text.slice(0, 4096);
+    if (head.charCodeAt(0) === 0xFEFF) head = head.slice(1); // BOM
+    head = head.trimStart();
+    if (head.startsWith('WEBVTT')) return true;
+    if (!head.startsWith('<')) return false;
+    // <tt …>、<tt>、帶前綴的 <ttml:tt …>，或 TTML 命名空間 / Netflix 的 timedtext 標記
+    return /<(?:[\w-]+:)?tt[\s>]/i.test(head) ||
+      head.includes('www.w3.org/ns/ttml') ||
+      head.includes('timedtext');
   }
 
   /**
@@ -166,6 +191,7 @@
         if (this.status !== 200) return;
         if (this.responseType !== '' && this.responseType !== 'text') return;
         try {
+          if (!mayBeSubtitleResponse(this.getResponseHeader('content-type'), this.getResponseHeader('content-length'))) return;
           handleResponseText(this.responseText, url, 'XHR');
         } catch (e) {}
       });
@@ -181,8 +207,13 @@
 
     if (!isMediaStreamUrl(url)) {
       fetchPromise
-        .then(response => response.clone().text())
-        .then(text => handleResponseText(text, url, 'Fetch'))
+        .then(response => {
+          // 先看標頭再決定要不要 clone + 讀取內容；不是字幕就完全不碰 body
+          if (!response.ok || response.type === 'opaque') return;
+          const headers = response.headers;
+          if (!mayBeSubtitleResponse(headers.get('content-type'), headers.get('content-length'))) return;
+          return response.clone().text().then(text => handleResponseText(text, url, 'Fetch'));
+        })
         .catch(() => {});
     }
 
@@ -303,11 +334,17 @@
 
   // ==================== 啟動 ====================
 
-  // 影片元素出現時（進入播放頁、換集）稍待 player 初始化後重新偵測
+  // 影片元素出現時（進入播放頁、換集）稍待 player 初始化後重新偵測。
+  // 只在播放頁檢查：首頁的預告片 billboard 也有 video，且 Netflix DOM 變動極頻繁，
+  // 瀏覽首頁時不需要為每個新增節點做子樹搜尋。
+  // （從首頁進入播放頁時 content.js 也會自行送出 DETECT_TRACKS）
   new MutationObserver((mutations) => {
+    if (!location.pathname.startsWith('/watch')) return;
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
-        if (node.nodeType === 1 && (node.tagName === 'VIDEO' || node.querySelector?.('video'))) {
+        if (node.nodeType !== 1) continue;
+        // getElementsByTagName 比 querySelector 便宜，且沒有子元素時直接略過
+        if (node.tagName === 'VIDEO' || (node.firstElementChild && node.getElementsByTagName('video').length)) {
           scheduleDetect(2000, true);
           return;
         }

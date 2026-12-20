@@ -26,6 +26,7 @@
     {
       "matches": ["*://*.netflix.com/*"],
       "js": [
+        "shared/defaults.js",
         "content/subtitle-renderer.js",
         "content/content.js"
       ],

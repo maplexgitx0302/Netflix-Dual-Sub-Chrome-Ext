@@ -12,25 +12,22 @@ const SubtitleRenderer = (() => {
 
   const LOG_PREFIX = '[NF雙語字幕-渲染]';
 
-  // 字幕樣式預設值（與 background/service-worker.js 的 DEFAULT_SETTINGS 一致）
-  const DEFAULT_SETTINGS = {
-    fontSize: 38, // px
-    position: 'above', // above | below
-    opacity: 0.9,
-    fontColor: '#ffffff',
-    bgColor: 'rgba(0, 0, 0, 0.75)'
-  };
+  // 字幕樣式預設值（shared/defaults.js，manifest 中排在本檔之前載入）
+  const DEFAULT_SETTINGS = NF_DUAL_SUB_DEFAULTS;
 
   // ==================== TTML/DFXP 解析器 ====================
 
   // Netflix TTML 預設 10,000,000 ticks per second；檔案可用 ttp:tickRate 覆寫
   const DEFAULT_TICK_RATE = 10000000;
 
+  // TTML 影格時間（HH:MM:SS:FF）的預設影格率；檔案可用 ttp:frameRate / ttp:frameRateMultiplier 覆寫
+  const DEFAULT_FRAME_RATE = 30;
+
   /**
    * 解析時間字串為秒數
-   * 支援格式: "HH:MM:SS.mmm", "HH:MM:SS:FF", "123.456s", "12345ms", "12345t" (tick)
+   * 支援格式: "HH:MM:SS.fff"（小數秒）, "HH:MM:SS:FF"（影格）, "123.456s", "12345ms", "12345t" (tick)
    */
-  function parseTimeString(timeStr, tickRate = DEFAULT_TICK_RATE) {
+  function parseTimeString(timeStr, tickRate = DEFAULT_TICK_RATE, frameRate = DEFAULT_FRAME_RATE) {
     if (!timeStr) return 0;
 
     // tick-based format (Netflix 常用)
@@ -51,26 +48,16 @@ const SubtitleRenderer = (() => {
       return parseFloat(sMatch[1]);
     }
 
-    // HH:MM:SS.mmm 或 HH:MM:SS:FF 格式
-    const timeMatch = timeStr.match(/^(\d+):(\d+):(\d+)(?:[.:](\d+))?$/);
+    // HH:MM:SS、HH:MM:SS.fff（小數秒）或 HH:MM:SS:FF（影格）格式
+    const timeMatch = timeStr.match(/^(\d+):(\d+):(\d+)(?:([.:])(\d+))?$/);
     if (timeMatch) {
-      const hours = parseInt(timeMatch[1]);
-      const minutes = parseInt(timeMatch[2]);
-      const seconds = parseInt(timeMatch[3]);
-      const fraction = timeMatch[4] ? parseInt(timeMatch[4]) : 0;
+      const [, hours, minutes, seconds, separator, fractionStr] = timeMatch;
+      let totalSeconds = parseInt(hours) * 3600 + parseInt(minutes) * 60 + parseInt(seconds);
 
-      let totalSeconds = hours * 3600 + minutes * 60 + seconds;
-
-      // 判斷小數部分位數
-      if (timeMatch[4]) {
-        const fractionStr = timeMatch[4];
-        if (fractionStr.length <= 3) {
-          // 毫秒
-          totalSeconds += fraction / Math.pow(10, fractionStr.length);
-        } else {
-          // 可能是 frame，假設 30fps
-          totalSeconds += fraction / 30;
-        }
+      if (fractionStr) {
+        totalSeconds += separator === '.'
+          ? parseInt(fractionStr) / Math.pow(10, fractionStr.length) // 小數秒，位數不限
+          : parseInt(fractionStr) / frameRate; // 影格數
       }
 
       return totalSeconds;
@@ -205,10 +192,16 @@ const SubtitleRenderer = (() => {
       }
 
       const ttElement = doc.querySelector('tt') || doc.documentElement;
-      const tickRate = parseInt(
-        ttElement.getAttribute('ttp:tickRate') ||
-        ttElement.getAttributeNS('http://www.w3.org/ns/ttml#parameter', 'tickRate')
-      ) || DEFAULT_TICK_RATE;
+      const TTP_NS = 'http://www.w3.org/ns/ttml#parameter';
+      const getParam = (name) => ttElement.getAttribute('ttp:' + name) || ttElement.getAttributeNS(TTP_NS, name);
+      const tickRate = parseInt(getParam('tickRate')) || DEFAULT_TICK_RATE;
+      // 實際影格率 = frameRate × frameRateMultiplier（例如 "1000 1001" → 29.97）
+      let frameRate = parseFloat(getParam('frameRate')) || DEFAULT_FRAME_RATE;
+      const multiplier = (getParam('frameRateMultiplier') || '').trim().split(/\s+/).map(Number);
+      if (multiplier.length === 2 && multiplier[0] > 0 && multiplier[1] > 0) {
+        frameRate = frameRate * multiplier[0] / multiplier[1];
+      }
+      const parseTime = (s) => parseTimeString(s, tickRate, frameRate);
 
       // ---- 建立垂直位置對照表，用於排序同時出現的多行字幕 ----
       const XML_NS = 'http://www.w3.org/XML/1998/namespace';
@@ -264,14 +257,14 @@ const SubtitleRenderer = (() => {
         const text = extractTextFromNode(p, styleRuby);
         if (!begin || !text) return;
 
-        const startTime = parseTimeString(begin, tickRate);
+        const startTime = parseTime(begin);
         const end = p.getAttribute('end');
         const dur = p.getAttribute('dur');
         let endTime;
         if (end) {
-          endTime = parseTimeString(end, tickRate);
+          endTime = parseTime(end);
         } else if (dur) {
-          endTime = startTime + parseTimeString(dur, tickRate);
+          endTime = startTime + parseTime(dur);
         } else {
           endTime = startTime + 5; // 預設顯示 5 秒
         }
@@ -436,6 +429,9 @@ const SubtitleRenderer = (() => {
       this.settings = { ...DEFAULT_SETTINGS };
 
       this._onTimeUpdate = this._onTimeUpdate.bind(this);
+      this._onFrame = this._onFrame.bind(this);
+      this._onPlay = this._onPlay.bind(this);
+      this._onPause = this._onPause.bind(this);
       this._onFullscreenChange = this._onFullscreenChange.bind(this);
       this._observerCallback = this._observerCallback.bind(this);
 
@@ -443,6 +439,7 @@ const SubtitleRenderer = (() => {
       this._positionTimer = null;
       this._observerTimer = null;
       this._startRetryTimer = null;
+      this._frameHandle = null;
     }
 
     /**
@@ -451,6 +448,7 @@ const SubtitleRenderer = (() => {
     loadSubtitles(data) {
       this.cues = parseSubtitle(data);
       console.log(LOG_PREFIX, `已載入 ${this.cues.length} 段字幕`);
+      if (this.isActive) this._onTimeUpdate(); // 暫停中換字幕也立即重繪
       return this.cues.length;
     }
 
@@ -484,8 +482,8 @@ const SubtitleRenderer = (() => {
       }
 
       this._createContainer();
-      this._attachListeners();
       this.isActive = true;
+      this._attachListeners();
       console.log(LOG_PREFIX, '渲染器已啟動');
     }
 
@@ -653,9 +651,7 @@ const SubtitleRenderer = (() => {
      * 監聽事件
      */
     _attachListeners() {
-      if (this.videoElement) {
-        this.videoElement.addEventListener('timeupdate', this._onTimeUpdate);
-      }
+      this._bindVideo(this.videoElement);
 
       document.addEventListener('fullscreenchange', this._onFullscreenChange);
       document.addEventListener('webkitfullscreenchange', this._onFullscreenChange);
@@ -674,9 +670,7 @@ const SubtitleRenderer = (() => {
      * 移除事件監聽
      */
     _detachListeners() {
-      if (this.videoElement) {
-        this.videoElement.removeEventListener('timeupdate', this._onTimeUpdate);
-      }
+      this._unbindVideo();
 
       document.removeEventListener('fullscreenchange', this._onFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', this._onFullscreenChange);
@@ -697,8 +691,61 @@ const SubtitleRenderer = (() => {
       }
     }
 
+    // ==================== 影片時間同步 ====================
+    // timeupdate 在 Chrome 約每 250ms 才觸發一次，字幕會比原生字幕慢半拍出現/消失。
+    // 播放中改以 requestAnimationFrame 逐格比對（二分搜尋 + 字串比較，成本極低）；
+    // 暫停時停止迴圈。timeupdate 仍保留：處理暫停中跳轉，也是背景分頁（rAF 暫停）時的後備。
+
+    _bindVideo(video) {
+      if (!video) return;
+      video.addEventListener('timeupdate', this._onTimeUpdate);
+      video.addEventListener('seeked', this._onTimeUpdate);
+      video.addEventListener('play', this._onPlay);
+      video.addEventListener('pause', this._onPause);
+      video.addEventListener('ended', this._onPause);
+      if (!video.paused) this._scheduleFrame();
+    }
+
+    _unbindVideo() {
+      this._cancelFrame();
+      const video = this.videoElement;
+      if (!video) return;
+      video.removeEventListener('timeupdate', this._onTimeUpdate);
+      video.removeEventListener('seeked', this._onTimeUpdate);
+      video.removeEventListener('play', this._onPlay);
+      video.removeEventListener('pause', this._onPause);
+      video.removeEventListener('ended', this._onPause);
+    }
+
+    _onPlay() {
+      this._scheduleFrame();
+    }
+
+    _onPause() {
+      this._cancelFrame();
+      this._onTimeUpdate();
+    }
+
+    _scheduleFrame() {
+      if (this._frameHandle !== null) return;
+      if (!this.isActive || !this.videoElement || this.videoElement.paused) return;
+      this._frameHandle = requestAnimationFrame(this._onFrame);
+    }
+
+    _cancelFrame() {
+      if (this._frameHandle === null) return;
+      cancelAnimationFrame(this._frameHandle);
+      this._frameHandle = null;
+    }
+
+    _onFrame() {
+      this._frameHandle = null;
+      this._onTimeUpdate();
+      this._scheduleFrame();
+    }
+
     /**
-     * 時間更新回呼
+     * 依目前播放時間更新字幕（每個畫格、timeupdate、seeked 都會呼叫）
      */
     _onTimeUpdate() {
       if (!this.isActive || !this.videoElement || !this.textElement) return;
@@ -805,11 +852,9 @@ const SubtitleRenderer = (() => {
       if (!document.contains(this.videoElement)) {
         const newVideo = document.querySelector('video');
         if (newVideo && newVideo !== this.videoElement) {
-          if (this.videoElement) {
-            this.videoElement.removeEventListener('timeupdate', this._onTimeUpdate);
-          }
+          this._unbindVideo();
           this.videoElement = newVideo;
-          this.videoElement.addEventListener('timeupdate', this._onTimeUpdate);
+          this._bindVideo(newVideo);
         }
       }
 

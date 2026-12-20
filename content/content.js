@@ -138,20 +138,8 @@
         });
         break;
 
-      case 'SET_ENABLED':
-        setEnabled(message.data.enabled);
-        sendResponse({ success: true });
-        break;
-
       case 'SET_SECOND_LANGUAGE':
         selectSecondLanguage(message.data.language);
-        sendResponse({ success: true });
-        break;
-
-      case 'UPDATE_SETTINGS':
-        // Popup 已將設定寫入 storage，這裡只需套用到渲染器
-        currentSettings = { ...currentSettings, ...message.data };
-        if (renderer) renderer.updateSettings(currentSettings);
         sendResponse({ success: true });
         break;
 
@@ -165,6 +153,7 @@
   // ==================== 開關 ====================
 
   /**
+   * 由 chrome.storage.onChanged 觸發（Popup 只寫 storage，不另外傳訊息）。
    * 關閉時不只隱藏覆蓋層，也停止換集重試與主動切換字幕軌道
    * （主動切換會讓 Netflix 原生字幕短暫變成別的語言，關閉後不該再發生）
    */
@@ -354,10 +343,14 @@
     if (result.secondLanguage) currentSecondLanguage = result.secondLanguage;
   });
 
-  // 開關也透過 storage 同步：Popup 的訊息送不到（例如 Netflix 不在目前分頁）時仍能關閉
+  // 開關與樣式設定以 storage 為唯一來源：Popup 只寫 storage，所有 Netflix 分頁都會同步套用
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (!isAlive || area !== 'local' || !changes.isEnabled) return;
-    setEnabled(changes.isEnabled.newValue !== false);
+    if (!isAlive || area !== 'local') return;
+    if (changes.isEnabled) setEnabled(changes.isEnabled.newValue !== false);
+    if (changes.settings) {
+      currentSettings = changes.settings.newValue || {};
+      if (renderer) renderer.updateSettings(currentSettings);
+    }
   });
 
   // 輪詢 URL 變更。Netflix 以 History API 導航，但 content script 位於

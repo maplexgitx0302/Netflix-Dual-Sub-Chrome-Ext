@@ -27,12 +27,11 @@
 
   let currentTabId = null;
   let isNetflixTab = false;
+  // 目前的樣式設定（記憶體中的副本）。拖動滑桿時直接合併後寫入 storage，
+  // 不再每次「先讀再寫」，避免多次非同步讀寫交錯而互相覆蓋。
+  let currentSettings = { ...NF_DUAL_SUB_DEFAULTS };
 
-  const FONT_SIZE_PRESETS = {
-    small: 29,
-    medium: 38,
-    large: 48
-  };
+  const FONT_SIZE_PRESETS = NF_DUAL_SUB_FONT_PRESETS; // shared/defaults.js
 
   // ==================== 初始化 ====================
 
@@ -61,6 +60,7 @@
 
     // 設定偏好
     if (stored.settings) {
+      currentSettings = { ...currentSettings, ...stored.settings };
       applyStoredSettings(stored.settings);
     }
 
@@ -135,54 +135,11 @@
   function populateLanguages(tracks, selectedLanguage) {
     languageSelect.innerHTML = '<option value="">-- 選擇第二字幕語言 --</option>';
 
-    // 語言顯示名稱對照表
-    const langNames = {
-      'en': '英文 English',
-      'ja': '日文 日本語',
-      'ko': '韓文 한국어',
-      'zh-Hans': '簡體中文',
-      'zh-Hant': '繁體中文',
-      'zh-TW': '繁體中文（台灣）',
-      'zh-CN': '簡體中文（中國）',
-      'es': '西班牙文 Español',
-      'fr': '法文 Français',
-      'de': '德文 Deutsch',
-      'it': '義大利文 Italiano',
-      'pt': '葡萄牙文 Português',
-      'pt-BR': '巴西葡萄牙文',
-      'ar': '阿拉伯文 العربية',
-      'hi': '印地文 हिन्दी',
-      'th': '泰文 ไทย',
-      'vi': '越南文 Tiếng Việt',
-      'id': '印尼文 Bahasa Indonesia',
-      'ms': '馬來文 Bahasa Melayu',
-      'tl': '菲律賓文 Filipino',
-      'tr': '土耳其文 Türkçe',
-      'pl': '波蘭文 Polski',
-      'nl': '荷蘭文 Nederlands',
-      'sv': '瑞典文 Svenska',
-      'da': '丹麥文 Dansk',
-      'fi': '芬蘭文 Suomi',
-      'no': '挪威文 Norsk',
-      'ru': '俄文 Русский',
-      'uk': '烏克蘭文 Українська',
-      'el': '希臘文 Ελληνικά',
-      'he': '希伯來文 עברית',
-      'ro': '羅馬尼亞文 Română',
-      'cs': '捷克文 Čeština',
-      'hu': '匈牙利文 Magyar'
-    };
-
     tracks.forEach(track => {
       const option = document.createElement('option');
       option.value = track.bcp47 || track.language;
       
-      // 使用自訂名稱或 Netflix 提供的名稱
-      const displayName = langNames[track.bcp47] || 
-                          langNames[track.language] || 
-                          track.displayName || 
-                          track.language;
-      option.textContent = displayName;
+      option.textContent = getLanguageLabel(track);
 
       if (selectedLanguage && (track.bcp47 === selectedLanguage || track.language === selectedLanguage)) {
         option.selected = true;
@@ -192,6 +149,34 @@
     });
 
     languageSelect.disabled = false;
+  }
+
+  // 語言名稱：以瀏覽器內建的 Intl.DisplayNames 產生「中文名稱 + 該語言自稱」，
+  // 任何 BCP-47 代碼都適用，不需維護對照表
+  const zhLanguageNames = createDisplayNames('zh-TW');
+
+  function createDisplayNames(locale) {
+    try {
+      return new Intl.DisplayNames([locale], { type: 'language' });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function getLanguageLabel(track) {
+    const code = track.bcp47 || track.language;
+    const fallback = track.displayName || code;
+    try {
+      const zhName = zhLanguageNames && zhLanguageNames.of(code);
+      if (!zhName || zhName === code) return fallback;
+      const nativeNames = createDisplayNames(code);
+      const nativeName = nativeNames && nativeNames.of(code);
+      return nativeName && nativeName !== zhName && nativeName !== code
+        ? `${zhName} ${nativeName}`
+        : zhName;
+    } catch (e) {
+      return fallback; // 非法語言代碼
+    }
   }
 
   function applyStoredSettings(settings) {
@@ -248,16 +233,8 @@
     const enabled = toggleEnabled.checked;
     updateDisabledState();
 
+    // content.js 透過 chrome.storage.onChanged 套用，所有 Netflix 分頁同步
     await chrome.storage.local.set({ isEnabled: enabled });
-
-    if (currentTabId && isNetflixTab) {
-      try {
-        await chrome.tabs.sendMessage(currentTabId, {
-          type: 'SET_ENABLED',
-          data: { enabled }
-        });
-      } catch (e) { }
-    }
   });
 
   // 語言選擇
@@ -313,20 +290,11 @@
     sendSettingsUpdate({ opacity: value / 100 });
   });
 
-  async function sendSettingsUpdate(settingsPartial) {
-    // 讀取完整設定再更新
-    const stored = await chrome.storage.local.get(['settings']);
-    const settings = { ...(stored.settings || {}), ...settingsPartial };
-    await chrome.storage.local.set({ settings });
-
-    if (currentTabId && isNetflixTab) {
-      try {
-        await chrome.tabs.sendMessage(currentTabId, {
-          type: 'UPDATE_SETTINGS',
-          data: settingsPartial
-        });
-      } catch (e) { }
-    }
+  function sendSettingsUpdate(settingsPartial) {
+    // 同步合併到記憶體副本後寫入；content.js 透過 chrome.storage.onChanged 套用。
+    // storage.set 依呼叫順序完成，最後一次寫入一定是最新值。
+    currentSettings = { ...currentSettings, ...settingsPartial };
+    chrome.storage.local.set({ settings: currentSettings });
   }
 
   // ==================== 啟動 ====================
