@@ -35,10 +35,41 @@
   let secondSubtitleLoaded = false; // 本集的第二字幕是否已成功載入
   let episodeRetryTimer = null;
   let episodeRetryCount = 0;
+  let urlPollTimer = null;
+
+  // ==================== 孤兒實例處理 ====================
+  // 擴充功能重新載入／更新後，舊的 content script 仍留在 Netflix 分頁裡繼續跑，
+  // 但已收不到 Popup 的訊息（關不掉）；新舊兩個渲染器還會互相刪掉對方的字幕容器
+  // 再各自重建（不停閃爍）。新實例啟動時廣播自己的 ID，舊實例收到後自行關閉。
+
+  const INSTANCE_ID = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  let isAlive = true;
+
+  function isExtensionContextValid() {
+    try {
+      return !!(chrome.runtime && chrome.runtime.id);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function shutdown(reason) {
+    if (!isAlive) return;
+    isAlive = false;
+    console.log(LOG_PREFIX, `停止此實例：${reason}`);
+    stopEpisodeRetry();
+    if (urlPollTimer) {
+      clearInterval(urlPollTimer);
+      urlPollTimer = null;
+    }
+    window.removeEventListener('popstate', checkUrlChange);
+    destroyRenderer();
+  }
 
   // ==================== 與 injected.js 溝通 ====================
 
   function postToInjected(type, data) {
+    if (!isAlive) return;
     window.postMessage({ source: SOURCE_CONTENT, type, data }, '*');
   }
 
@@ -50,8 +81,23 @@
   }
 
   window.addEventListener('message', (event) => {
+    if (!isAlive) return;
     if (event.source !== window) return;
-    if (!event.data || event.data.source !== SOURCE_INJECTED) return;
+    if (!event.data) return;
+
+    // 較新的 content script 實例已啟動 → 本實例是擴充功能重新載入前留下的，自行關閉
+    if (event.data.source === SOURCE_CONTENT) {
+      if (event.data.type === 'CONTENT_INSTANCE_STARTED' && event.data.data?.id !== INSTANCE_ID) {
+        shutdown('已有較新的實例接手');
+      }
+      return;
+    }
+    if (event.data.source !== SOURCE_INJECTED) return;
+
+    if (!isExtensionContextValid()) {
+      shutdown('擴充功能已重新載入或停用');
+      return;
+    }
 
     const { type, data } = event.data;
     switch (type) {
@@ -63,7 +109,7 @@
         if (!data.content || !data.language) break;
         subtitleContentCache.set(data.language, data.content);
         console.log(LOG_PREFIX, `[快取] 已快取 ${data.language} 字幕內容`);
-        if (data.language === currentSecondLanguage) {
+        if (isEnabled && data.language === currentSecondLanguage) {
           showSecondSubtitle(data.language, data.content);
         }
         break;
@@ -93,8 +139,7 @@
         break;
 
       case 'SET_ENABLED':
-        isEnabled = message.data.enabled;
-        if (renderer) renderer.setVisible(isEnabled);
+        setEnabled(message.data.enabled);
         sendResponse({ success: true });
         break;
 
@@ -117,6 +162,33 @@
     }
   });
 
+  // ==================== 開關 ====================
+
+  /**
+   * 關閉時不只隱藏覆蓋層，也停止換集重試與主動切換字幕軌道
+   * （主動切換會讓 Netflix 原生字幕短暫變成別的語言，關閉後不該再發生）
+   */
+  function setEnabled(enabled) {
+    enabled = !!enabled;
+    if (enabled === isEnabled) {
+      if (renderer) renderer.setVisible(isEnabled);
+      return;
+    }
+    isEnabled = enabled;
+
+    if (!isEnabled) {
+      stopEpisodeRetry();
+      if (renderer) renderer.setVisible(false);
+      return;
+    }
+
+    if (renderer && secondSubtitleLoaded) {
+      renderer.setVisible(true);
+    } else if (currentSecondLanguage && isWatchPage()) {
+      selectSecondLanguage(currentSecondLanguage);
+    }
+  }
+
   // ==================== 字幕載入 ====================
 
   function handleTracksFound(tracks) {
@@ -135,6 +207,7 @@
   function selectSecondLanguage(language) {
     if (!language) return;
     currentSecondLanguage = language;
+    if (!isEnabled) return; // 關閉中只記住選擇，重新開啟時再載入
 
     if (subtitleContentCache.has(language)) {
       console.log(LOG_PREFIX, `[快取] 使用快取的 ${language} 字幕`);
@@ -205,7 +278,7 @@
     stopEpisodeRetry();
     episodeRetryCount = 0;
     episodeRetryTimer = setInterval(() => {
-      if (secondSubtitleLoaded || !isWatchPage() || !currentSecondLanguage) {
+      if (secondSubtitleLoaded || !isEnabled || !isWatchPage() || !currentSecondLanguage) {
         stopEpisodeRetry();
         return;
       }
@@ -238,6 +311,11 @@
   }
 
   function checkUrlChange() {
+    if (!isAlive) return;
+    if (!isExtensionContextValid()) {
+      shutdown('擴充功能已重新載入或停用');
+      return;
+    }
     if (location.href === lastUrl) return;
 
     const wasWatch = lastUrl.includes('/watch');
@@ -263,6 +341,11 @@
 
   // ==================== 初始化 ====================
 
+  // 通知先前留下的舊實例（擴充功能重新載入前的 content script）停止運作
+  window.postMessage({ source: SOURCE_CONTENT, type: 'CONTENT_INSTANCE_STARTED', data: { id: INSTANCE_ID } }, '*');
+  // 移除舊實例可能殘留的字幕容器
+  document.querySelectorAll('#nf-dual-sub-container').forEach(el => el.remove());
+
   injectScript(); // document_start 時立即注入，才能在 Netflix 發出請求前完成攔截
 
   chrome.storage.local.get(['isEnabled', 'settings', 'secondLanguage'], (result) => {
@@ -271,9 +354,15 @@
     if (result.secondLanguage) currentSecondLanguage = result.secondLanguage;
   });
 
+  // 開關也透過 storage 同步：Popup 的訊息送不到（例如 Netflix 不在目前分頁）時仍能關閉
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (!isAlive || area !== 'local' || !changes.isEnabled) return;
+    setEnabled(changes.isEnabled.newValue !== false);
+  });
+
   // 輪詢 URL 變更。Netflix 以 History API 導航，但 content script 位於
   // isolated world，在這裡 patch history.pushState 攔截不到頁面自己的呼叫，
   // 因此以輪詢搭配 popstate（事件可跨 world）作為偵測機制。
-  setInterval(checkUrlChange, URL_POLL_INTERVAL_MS);
+  urlPollTimer = setInterval(checkUrlChange, URL_POLL_INTERVAL_MS);
   window.addEventListener('popstate', checkUrlChange);
 })();

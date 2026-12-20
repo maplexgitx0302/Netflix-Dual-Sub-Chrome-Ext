@@ -430,7 +430,9 @@ const SubtitleRenderer = (() => {
       this.textElement = null;
       this.videoElement = null;
       this.isActive = false;
+      this.isVisible = true; // 使用者開關狀態；重建容器時必須沿用，否則關閉後又會自己跑出來
       this.lastDisplayedText = '';
+      this._lastBottom = null; // 上一次採用的 bottom 值，原生字幕暫時消失時沿用，避免上下跳動
       this.settings = { ...DEFAULT_SETTINGS };
 
       this._onTimeUpdate = this._onTimeUpdate.bind(this);
@@ -507,8 +509,9 @@ const SubtitleRenderer = (() => {
      * 暫時隱藏/顯示（不銷毀）
      */
     setVisible(visible) {
+      this.isVisible = !!visible;
       if (this.container) {
-        this.container.style.display = visible ? 'flex' : 'none';
+        this.container.style.display = this.isVisible ? 'flex' : 'none';
       }
     }
 
@@ -532,9 +535,9 @@ const SubtitleRenderer = (() => {
         position: 'fixed',
         left: '0',
         right: '0',
-        bottom: '22%',
+        bottom: this._lastBottom || '22%',
         zIndex: '2147483646',
-        display: 'flex',
+        display: this.isVisible ? 'flex' : 'none',
         justifyContent: 'center',
         alignItems: 'flex-end',
         pointerEvents: 'none',
@@ -561,9 +564,7 @@ const SubtitleRenderer = (() => {
       });
 
       this.container.appendChild(this.textElement);
-
-      const targetParent = document.fullscreenElement || document.body;
-      targetParent.appendChild(this.container);
+      this._attachContainer();
 
       // 新容器是空的：清掉上次顯示的文字，讓下一次 timeupdate 立即重繪目前字幕
       this.lastDisplayedText = '';
@@ -577,7 +578,7 @@ const SubtitleRenderer = (() => {
       if (!this.container) return;
 
       if (this.settings.position === 'below') {
-        this.container.style.bottom = '4%';
+        this._setBottom('4%');
         return;
       }
 
@@ -589,22 +590,43 @@ const SubtitleRenderer = (() => {
       if (nfSub) {
         const rect = nfSub.getBoundingClientRect();
         // 元素的底部在視口下半區才採用（避免誤判大容器）
-        if (rect.bottom > window.innerHeight * 0.5 && rect.height < window.innerHeight * 0.4) {
-          this.container.style.bottom = (window.innerHeight - rect.top + 12) + 'px';
+        if (rect.height > 0 && rect.bottom > window.innerHeight * 0.5 && rect.height < window.innerHeight * 0.4) {
+          this._setBottom(Math.round(window.innerHeight - rect.top + 12) + 'px');
           return;
         }
       }
-      // fallback：Netflix 字幕通常在底部 10–15%，設 22% 確保在其上方
-      this.container.style.bottom = '22%';
+      // 原生字幕在兩句之間會暫時消失：沿用上一次的位置，不要跳回 22% 再跳回來（看起來像閃爍）。
+      // 從未偵測到原生字幕時才 fallback：Netflix 字幕通常在底部 10–15%，設 22% 確保在其上方
+      if (this._lastBottom && this._lastBottom !== '4%') return;
+      this._setBottom('22%');
+    }
+
+    _setBottom(value) {
+      this._lastBottom = value;
+      if (this.container && this.container.style.bottom !== value) {
+        this.container.style.bottom = value;
+      }
     }
 
     /**
-     * 移除字幕容器
+     * 把容器掛到正確的父元素（全螢幕時須在全螢幕元素內，否則會被遮住）。
+     * 只搬移、不重建，字幕文字與透明度維持原狀，不會閃一下。
+     */
+    _attachContainer() {
+      if (!this.container) return;
+      const targetParent = document.fullscreenElement || document.body;
+      if (targetParent && this.container.parentElement !== targetParent) {
+        targetParent.appendChild(this.container);
+      }
+    }
+
+    /**
+     * 移除字幕容器（只移除自己的容器；用 getElementById 會誤刪其他實例的容器，
+     * 兩個實例互刪互建就會不停閃爍）
      */
     _removeContainer() {
-      const existing = document.getElementById('nf-dual-sub-container');
-      if (existing) {
-        existing.remove();
+      if (this.container) {
+        this.container.remove();
       }
       this.container = null;
       this.textElement = null;
@@ -751,15 +773,10 @@ const SubtitleRenderer = (() => {
       // 確保在全螢幕時將容器移入全螢幕元素內，否則會被遮擋
       setTimeout(() => {
         if (!this.isActive) return;
-        
-        const container = document.getElementById('nf-dual-sub-container');
-        const targetParent = document.fullscreenElement || document.body;
-        
-        if (container) {
-          if (container.parentElement !== targetParent) {
-            targetParent.appendChild(container);
-            this._repositionContainer();
-          }
+
+        if (this.container) {
+          this._attachContainer();
+          this._repositionContainer();
         } else {
           this._createContainer();
         }
@@ -796,8 +813,10 @@ const SubtitleRenderer = (() => {
         }
       }
 
-      // 偵測容器是否被移除
-      if (this.container && !document.contains(this.container)) {
+      // 容器被移除或掛錯位置（例如進出全螢幕）：直接搬回去，不重建，避免字幕淡出再淡入
+      if (this.container) {
+        this._attachContainer();
+      } else {
         this._createContainer();
       }
     }

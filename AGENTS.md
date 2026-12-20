@@ -82,9 +82,34 @@ Chrome content scripts run in an isolated JavaScript world and cannot access `wi
 | injected → content | `SUBTITLE_SWITCH_DONE` | Active switch finished and the original track was restored |
 | content → injected | `DETECT_TRACKS` | Start a fresh track-detection round |
 | content → injected | `SWITCH_SUBTITLE_TRACK` | Temporarily switch the player to `{language}` to trigger its download |
+| content → content | `CONTENT_INSTANCE_STARTED` | A new content-script instance announces `{id}`; any older instance shuts itself down (see "Orphaned content scripts") |
 | popup → content | `GET_STATE`, `SET_ENABLED`, `SET_SECOND_LANGUAGE`, `UPDATE_SETTINGS`, `RETRY_DETECT` | Popup controls |
 
 `window.postMessage` traffic is tagged with `source: 'nf-dual-sub-injected'` / `'nf-dual-sub-content'`.
+
+### Orphaned content scripts
+
+Reloading or updating the extension does **not** stop the old content script in an open
+Netflix tab: it keeps running with a dead `chrome.runtime` and can no longer receive popup
+messages. Before 1.3.1 its renderer and the new one also deleted each other's container
+(both looked it up by the shared ID) and recreated it every ~250 ms, so the subtitle
+flashed and the toggle could not hide it. Now:
+- each `content.js` instance posts `CONTENT_INSTANCE_STARTED` with a random ID at startup;
+  an instance that sees a different ID calls `shutdown()` (stops timers, destroys its renderer);
+- `checkUrlChange()` and the injected-message handler also call `shutdown()` once
+  `chrome.runtime.id` is gone;
+- the renderer only ever removes **its own** container (`this.container`), never by ID.
+
+An orphan left by a version before 1.3.1 does not know this message, so after upgrading
+from one, the Netflix tab must be refreshed once.
+
+### Enabled toggle
+
+`setEnabled()` in `content.js` is the single entry point (popup `SET_ENABLED` message and
+`chrome.storage.onChanged` on `isEnabled`). Turning it off hides the overlay **and** stops
+the episode watchdog and active track switching, since a switch briefly changes Netflix's
+own subtitle language. The renderer stores the state in `isVisible` and applies it whenever
+the container is created, so re-creation never brings a hidden overlay back.
 
 ### Subtitle delivery flow
 
@@ -137,7 +162,9 @@ data keep their original order (no regression for single-cue subtitles).
 
 ### Renderer positioning
 
-The overlay `div` is appended to `document.body` with `position: fixed` set via **inline styles only** — never CSS classes — to prevent Netflix's page CSS from overriding it. `_repositionContainer()` runs on a 500 ms timer and tries to find `.player-timedtext-text-container` (or fallbacks) via `getBoundingClientRect()` to place the overlay just above the native subtitle. Fallback is `bottom: 22%`.
+The overlay `div` is appended to `document.body` with `position: fixed` set via **inline styles only** — never CSS classes — to prevent Netflix's page CSS from overriding it. `_repositionContainer()` runs on a 500 ms timer and tries to find `.player-timedtext-text-container` (or fallbacks) via `getBoundingClientRect()` to place the overlay just above the native subtitle. While the native subtitle is absent (between lines) the last position (`_lastBottom`) is kept; `bottom: 22%` is used only before any native subtitle has been seen, so the overlay doesn't jump up and down.
+
+When the container is detached or sits under the wrong parent (fullscreen in/out), `_attachContainer()` moves the existing node rather than recreating it — recreation resets the text to opacity 0 and causes a visible fade-out/fade-in.
 
 ### Settings schema (`chrome.storage.local`)
 
